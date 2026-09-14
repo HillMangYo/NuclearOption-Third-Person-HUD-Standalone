@@ -1,6 +1,8 @@
 # Third Person HUD - Standalone
 
 Shows the normal flight HUD in Orbit and Chase cameras while following your aircraft.
+The game's stock G-force blackout, desaturation, vignette, and muffled-audio effect
+also remains active in those views.
 
 It does not include the other NO Tactitools features. Do not install it with NO Tactitools Plus or the older standalone ThirdPersonHUD mod.
 

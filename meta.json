@@ -2,12 +2,12 @@
   "id": "NuclearOption-Third-Person-HUD-Standalone",
   "artifact": {
     "fileName": "ThirdPersonHUDPlusStandalone.dll",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "category": "release",
     "type": "plugin",
     "gameVersion": "0.34",
     "downloadUrl": null,
-    "hash": "sha256:8fbfa120607e84ff8c4255b71c76e48c2097c667cd12334fe76a112a918093d2",
+    "hash": "sha256:bf5aa58ba425fdb69ed7b6b518ed1f70dde1cbf45028bd15f39c47766f836de9",
     "extends": null,
     "dependencies": [],
     "incompatibilities": [

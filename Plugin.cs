@@ -8,6 +8,7 @@ using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using UnityEngine;
 
 namespace ThirdPersonHUDPlusStandalone
@@ -21,7 +22,7 @@ namespace ThirdPersonHUDPlusStandalone
     {
         public const string PluginGuid = "local.nuclearoption.thirdpersonhudplusstandalone";
         public const string PluginName = "Third Person HUD Plus - Standalone";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.1.0";
 
         internal static ConfigEntry<bool> HudEnabled;
         internal static ConfigEntry<bool> HudRoll;
@@ -89,6 +90,12 @@ namespace ThirdPersonHUDPlusStandalone
 
         private static readonly FieldInfo ThrottleReadingField =
             AccessTools.Field(typeof(ThrottleGauge), "throttleReading");
+
+        private static readonly FieldInfo CameraModeField =
+            AccessTools.Field(typeof(CameraStateManager), "cameraMode");
+
+        private static readonly MethodInfo EffectiveGForceCameraModeMethod =
+            AccessTools.Method(typeof(ThirdPersonHud), nameof(GetEffectiveGForceCameraMode));
 
         private static readonly HashSet<string> LoggedErrors = new HashSet<string>();
 
@@ -177,6 +184,42 @@ namespace ThirdPersonHUDPlusStandalone
                    Plugin.HudEnabled.Value &&
                    IsExternalCamera() &&
                    IsFollowingLocalAircraft();
+        }
+
+        private static CameraMode GetEffectiveGForceCameraMode()
+        {
+            // GLOC only renders its stock blackout in cockpit mode. Report cockpit
+            // mode while this mod owns the HUD so the game reuses the exact same
+            // blackout, desaturation, vignette, and muffled-audio effect.
+            return ShouldShowExternalHud()
+                ? CameraMode.cockpit
+                : CameraStateManager.cameraMode;
+        }
+
+        private static IEnumerable<CodeInstruction> EnableExternalGForceEffect(
+            IEnumerable<CodeInstruction> instructions,
+            string context)
+        {
+            bool replaced = false;
+
+            foreach (CodeInstruction instruction in instructions)
+            {
+                if (instruction.opcode == OpCodes.Ldsfld &&
+                    Equals(instruction.operand, CameraModeField))
+                {
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = EffectiveGForceCameraModeMethod;
+                    replaced = true;
+                }
+
+                yield return instruction;
+            }
+
+            if (!replaced && Plugin.PluginLogger != null)
+            {
+                Plugin.PluginLogger.LogWarning(
+                    "Third-person G-force effect could not patch '" + context + "'.");
+            }
         }
 
         private static void ApplyCanvas()
@@ -409,6 +452,26 @@ namespace ThirdPersonHUDPlusStandalone
                 {
                     LogErrorOnce("FlightHud.Update", exception);
                 }
+            }
+        }
+
+        [HarmonyPatch(typeof(GLOC), nameof(GLOC.SimulateGLOC))]
+        private static class GLocSimulatePatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(
+                IEnumerable<CodeInstruction> instructions)
+            {
+                return EnableExternalGForceEffect(instructions, "GLOC.SimulateGLOC");
+            }
+        }
+
+        [HarmonyPatch(typeof(GLOC), "GLOC_OnSwitchCamera")]
+        private static class GLocCameraSwitchPatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(
+                IEnumerable<CodeInstruction> instructions)
+            {
+                return EnableExternalGForceEffect(instructions, "GLOC.GLOC_OnSwitchCamera");
             }
         }
 
