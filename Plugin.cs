@@ -5,11 +5,13 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
+using NuclearOption.PhysicalHUD;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace ThirdPersonHUDPlusStandalone
 {
@@ -22,7 +24,7 @@ namespace ThirdPersonHUDPlusStandalone
     {
         public const string PluginGuid = "local.nuclearoption.thirdpersonhudplusstandalone";
         public const string PluginName = "Third Person HUD Plus - Standalone";
-        public const string PluginVersion = "1.1.0";
+        public const string PluginVersion = "1.2.0";
 
         internal static ConfigEntry<bool> HudEnabled;
         internal static ConfigEntry<bool> HudRoll;
@@ -46,13 +48,13 @@ namespace ThirdPersonHUDPlusStandalone
                 "Third Person HUD",
                 "HUD Roll",
                 false,
-                "Allow the HUD to roll with the aircraft. False keeps the main HUD level.");
+                "Allow the HUD to roll with the aircraft in the Orbit camera. False keeps it level; the aircraft symbol still banks.");
 
             HudBoundToScreen = Config.Bind(
                 "Third Person HUD",
                 "HUD Bound To Screen",
                 false,
-                "Pin the HUD center to the screen instead of using the game's normal HUD position.");
+                "Pin the old flat HUD to the screen. Has no effect on the 3D HUD added in game version 0.35.");
 
             HudScreenOffset = Config.Bind(
                 "Third Person HUD",
@@ -65,9 +67,21 @@ namespace ThirdPersonHUDPlusStandalone
             harmony = new Harmony(PluginGuid);
             harmony.PatchAll(typeof(Plugin).Assembly);
 
+            // Register after Unity's layout rebuild handler. The scene's floating
+            // origin moves Canvas roots during LateUpdate; final UI coordinates
+            // must be assigned after those roots and their layout have settled.
+            _ = CanvasUpdateRegistry.instance;
+            Canvas.willRenderCanvases += ThirdPersonHud.BeforeCanvasRender;
+
             ThirdPersonHud.TrySetRegularNottCompatibility("Plugin startup");
 
             Logger.LogInfo("HUD-only plugin loaded. Regular NOTT, autopilot, and targeting features were not included.");
+            Logger.LogInfo("HUD uses canvas-relative coordinates at render time (world-shift snap fix).");
+        }
+
+        private void OnDestroy()
+        {
+            Canvas.willRenderCanvases -= ThirdPersonHud.BeforeCanvasRender;
         }
 
         private static void OnHudEnabledChanged(object sender, EventArgs eventArgs)
@@ -79,23 +93,29 @@ namespace ThirdPersonHUDPlusStandalone
 
     internal static class ThirdPersonHud
     {
-        private static readonly FieldInfo PitchCompassCenterField =
-            AccessTools.Field(typeof(FlightHud), "pitchCompassCenter");
-
-        private static readonly FieldInfo CockpitTransformField =
-            AccessTools.Field(typeof(FlightHud), "cockpitTransform");
-
         private static readonly FieldInfo FuelReadingField =
             AccessTools.Field(typeof(FuelGauge), "fuelReading");
 
         private static readonly FieldInfo ThrottleReadingField =
             AccessTools.Field(typeof(ThrottleGauge), "throttleReading");
 
+        // Direct field access avoids reflection/boxing in the per-frame projection pass.
+        private static readonly AccessTools.FieldRef<FlightHud, Transform> CockpitTransform =
+            AccessTools.FieldRefAccess<FlightHud, Transform>("cockpitTransform");
+        private static readonly AccessTools.FieldRef<FlightHud, GameObject> PitchCenter =
+            AccessTools.FieldRefAccess<FlightHud, GameObject>("pitchCompassCenter");
+        private static readonly AccessTools.FieldRef<FlightHud, RawImage> PitchCompass =
+            AccessTools.FieldRefAccess<FlightHud, RawImage>("pitchCompass");
+        private static readonly AccessTools.FieldRef<FlightHud, Canvas> HudCanvas =
+            AccessTools.FieldRefAccess<FlightHud, Canvas>("canvas");
+        private static readonly AccessTools.FieldRef<PhysicalHUDCenter, Transform> PitchLadderGimbal =
+            AccessTools.FieldRefAccess<PhysicalHUDCenter, Transform>("pitchLadderGimbal");
+
         private static readonly FieldInfo CameraModeField =
             AccessTools.Field(typeof(CameraStateManager), "cameraMode");
 
-        private static readonly MethodInfo EffectiveGForceCameraModeMethod =
-            AccessTools.Method(typeof(ThirdPersonHud), nameof(GetEffectiveGForceCameraMode));
+        private static readonly MethodInfo EffectiveCameraModeMethod =
+            AccessTools.Method(typeof(ThirdPersonHud), nameof(GetEffectiveCameraMode));
 
         private static readonly HashSet<string> LoggedErrors = new HashSet<string>();
 
@@ -103,6 +123,21 @@ namespace ThirdPersonHUDPlusStandalone
         private static bool externalCanvasWasEnabled;
         private static bool mapNeedsCockpitRestore;
         private static bool regularNottCompatibilityLogged;
+        private static FuelGauge currentFuelGauge;
+        private static ThrottleGauge currentThrottleGauge;
+        private static bool renderPassLogged;
+
+        internal static void BeforeCanvasRender()
+        {
+            try
+            {
+                UpdateFlightHud(SceneSingleton<FlightHud>.i, SceneSingleton<CameraStateManager>.i);
+            }
+            catch (Exception exception)
+            {
+                LogErrorOnce("Canvas render HUD synchronization", exception);
+            }
+        }
 
         internal static void TryApplyCanvas(string context)
         {
@@ -186,17 +221,18 @@ namespace ThirdPersonHUDPlusStandalone
                    IsFollowingLocalAircraft();
         }
 
-        private static CameraMode GetEffectiveGForceCameraMode()
+        private static CameraMode GetEffectiveCameraMode()
         {
-            // GLOC only renders its stock blackout in cockpit mode. Report cockpit
-            // mode while this mod owns the HUD so the game reuses the exact same
-            // blackout, desaturation, vignette, and muffled-audio effect.
+            // The game draws its 3D HUD, landing guides and G-force blackout only in
+            // cockpit mode. Report cockpit mode to those methods while this mod owns
+            // the HUD. The 3D HUD is placed from the live camera position, so it
+            // lines up with the world from outside the aircraft too.
             return ShouldShowExternalHud()
                 ? CameraMode.cockpit
                 : CameraStateManager.cameraMode;
         }
 
-        private static IEnumerable<CodeInstruction> EnableExternalGForceEffect(
+        private static IEnumerable<CodeInstruction> TreatExternalViewAsCockpit(
             IEnumerable<CodeInstruction> instructions,
             string context)
         {
@@ -208,7 +244,7 @@ namespace ThirdPersonHUDPlusStandalone
                     Equals(instruction.operand, CameraModeField))
                 {
                     instruction.opcode = OpCodes.Call;
-                    instruction.operand = EffectiveGForceCameraModeMethod;
+                    instruction.operand = EffectiveCameraModeMethod;
                     replaced = true;
                 }
 
@@ -218,7 +254,7 @@ namespace ThirdPersonHUDPlusStandalone
             if (!replaced && Plugin.PluginLogger != null)
             {
                 Plugin.PluginLogger.LogWarning(
-                    "Third-person G-force effect could not patch '" + context + "'.");
+                    "Third-person view could not patch '" + context + "'.");
             }
         }
 
@@ -278,43 +314,156 @@ namespace ThirdPersonHUDPlusStandalone
             mapNeedsCockpitRestore = false;
         }
 
-        private static void UpdateFlightHud(FlightHud flightHud)
+        private static void UpdateFlightHud(FlightHud flightHud, CameraStateManager cameraManager)
         {
-            if (flightHud == null || !ShouldShowExternalHud())
+            if (flightHud == null || !flightHud.isActiveAndEnabled ||
+                cameraManager == null || cameraManager != SceneSingleton<CameraStateManager>.i ||
+                !ShouldShowExternalHud())
+            {
+                return;
+            }
+
+            Camera camera = cameraManager.mainCamera;
+            Transform cockpit = CockpitTransform(flightHud);
+            Aircraft aircraft = flightHud.CurrentAircraft;
+            Rigidbody body = aircraft != null && aircraft.cockpit != null ? aircraft.cockpit.rb : null;
+            if (camera == null || cockpit == null || body == null)
             {
                 return;
             }
 
             CameraMode cameraMode = CameraStateManager.cameraMode;
             Transform hudCenter = flightHud.GetHUDCenter();
-
-            if (!Plugin.HudRoll.Value && cameraMode == CameraMode.orbit)
+            if (hudCenter == null)
             {
-                SetWorldRoll(hudCenter, 0f);
-
-                GameObject pitchCompassCenter = GetFieldValue<GameObject>(
-                    PitchCompassCenterField,
-                    flightHud);
-
-                Transform cockpitTransform = GetFieldValue<Transform>(
-                    CockpitTransformField,
-                    flightHud);
-
-                if (pitchCompassCenter != null && cockpitTransform != null)
-                {
-                    SetWorldRoll(pitchCompassCenter.transform, cockpitTransform.eulerAngles.z);
-                }
+                return;
             }
 
-            if (Plugin.HudBoundToScreen.Value && hudCenter != null)
+            Canvas canvas = HudCanvas(flightHud);
+            if (canvas == null || !canvas.isActiveAndEnabled)
+            {
+                return;
+            }
+            Canvas rootCanvas = canvas.rootCanvas;
+            RectTransform canvasRect = rootCanvas.transform as RectTransform;
+            if (canvasRect == null)
+            {
+                return;
+            }
+
+            // Run after camera movement AND Canvas layout. An origin shift moves
+            // Canvas roots too, so raw screen pixels must not be world positions.
+            // Do not call FlightHud.Update again: other mods patch it too.
+            Vector3 cockpitPosition = cockpit.position;
+            if (Plugin.HudBoundToScreen.Value)
             {
                 Vector2 offset = Plugin.HudScreenOffset.Value;
-                hudCenter.position = new Vector3(
-                    0.5f * Screen.width + offset.x,
-                    0.5f * Screen.height + offset.y,
-                    0f);
+                Rect viewport = camera.pixelRect;
+                SetHudScreenPosition(hudCenter, rootCanvas, canvasRect, new Vector3(
+                    viewport.center.x + offset.x,
+                    viewport.center.y + offset.y,
+                    0f));
+            }
+            else
+            {
+                SetHudScreenPosition(hudCenter, rootCanvas, canvasRect, ProjectHudPoint(
+                    camera, cockpitPosition + cockpit.forward * 4000f));
             }
 
+            float cameraRoll = camera.transform.eulerAngles.z;
+            float aircraftRoll = cockpit.eulerAngles.z;
+            bool levelOrbitHud = !Plugin.HudRoll.Value && cameraMode == CameraMode.orbit;
+            hudCenter.eulerAngles = new Vector3(0f, 0f,
+                levelOrbitHud ? 0f : aircraftRoll - cameraRoll);
+
+            GameObject pitchCenter = PitchCenter(flightHud);
+            if (pitchCenter != null)
+            {
+                pitchCenter.transform.eulerAngles = new Vector3(0f, 0f,
+                    levelOrbitHud ? aircraftRoll : -cameraRoll);
+            }
+
+            RawImage pitchCompass = PitchCompass(flightHud);
+            if (pitchCompass != null)
+            {
+                pitchCompass.transform.localScale = Vector3.one * (50f / camera.fieldOfView);
+            }
+
+            // Correct this world-space marker after moving its HUD parent, otherwise
+            // the parent correction itself offsets the marker a second time.
+            Image velocityVector = flightHud.velocityVector;
+            if (velocityVector != null && velocityVector.gameObject.activeSelf)
+            {
+                SetHudScreenPosition(velocityVector.transform, rootCanvas, canvasRect, ProjectHudPoint(
+                    camera, cockpitPosition + body.linearVelocity * 1000f));
+            }
+
+            if (currentFuelGauge != null)
+            {
+                UpdateGaugeRoll(currentFuelGauge, FuelReadingField);
+            }
+            if (currentThrottleGauge != null)
+            {
+                UpdateGaugeRoll(currentThrottleGauge, ThrottleReadingField);
+            }
+            if (!renderPassLogged && Plugin.PluginLogger != null)
+            {
+                Plugin.PluginLogger.LogInfo("HUD render synchronization active on " + rootCanvas.renderMode + " canvas.");
+                renderPassLogged = true;
+            }
+        }
+
+        private static void SetHudScreenPosition(
+            Transform element, Canvas canvas, RectTransform canvasRect, Vector3 screenPosition)
+        {
+            if (!CanvasCoordinates.IsFinite(screenPosition.x) ||
+                !CanvasCoordinates.IsFinite(screenPosition.y) ||
+                !CanvasCoordinates.IsFinite(screenPosition.z))
+            {
+                return;
+            }
+
+            if (canvas.renderMode == RenderMode.WorldSpace)
+            {
+                Vector3 worldPosition;
+                if (RectTransformUtility.ScreenPointToWorldPointInRectangle(
+                    canvasRect, screenPosition, canvas.worldCamera, out worldPosition))
+                {
+                    element.position = worldPosition;
+                }
+                return;
+            }
+
+            Rect pixels = new Rect(0f, 0f, Screen.width, Screen.height);
+            if (canvas.renderMode == RenderMode.ScreenSpaceCamera && canvas.worldCamera != null)
+            {
+                pixels = canvas.worldCamera.pixelRect;
+            }
+            if (pixels.width <= 0f || pixels.height <= 0f)
+            {
+                return;
+            }
+
+            Rect bounds = canvasRect.rect;
+            Vector3 canvasPosition = new Vector3(
+                CanvasCoordinates.ToCanvasAxis(screenPosition.x, pixels.xMin, pixels.width, bounds.xMin, bounds.width),
+                CanvasCoordinates.ToCanvasAxis(screenPosition.y, pixels.yMin, pixels.height, bounds.yMin, bounds.height),
+                screenPosition.z);
+            // TransformPoint cancels the root translation when Unity stores this
+            // as a child-local position. A later origin/layout reset cannot add a jump.
+            element.position = canvasRect.TransformPoint(canvasPosition);
+        }
+
+        private static Vector3 ProjectHudPoint(Camera camera, Vector3 worldPosition)
+        {
+            Vector3 screenPosition = camera.WorldToScreenPoint(worldPosition);
+            // Flatten visible points onto the HUD plane. Keep signed depth for
+            // points behind the camera, matching the game's projection convention.
+            if (screenPosition.z > 0f)
+            {
+                screenPosition.z = 0f;
+            }
+            return screenPosition;
         }
 
         private static void UpdateGaugeRoll(object gauge, FieldInfo readingField)
@@ -332,16 +481,6 @@ namespace ThirdPersonHUDPlusStandalone
             {
                 SetWorldRoll(reading.transform, 0f);
             }
-        }
-
-        private static T GetFieldValue<T>(FieldInfo field, object instance) where T : class
-        {
-            if (field == null || instance == null)
-            {
-                return null;
-            }
-
-            return field.GetValue(instance) as T;
         }
 
         private static void SetWorldRoll(Transform transform, float roll)
@@ -365,6 +504,87 @@ namespace ThirdPersonHUDPlusStandalone
 
             Plugin.PluginLogger.LogWarning(
                 "Third-person HUD skipped '" + context + "': " + exception.Message);
+        }
+
+        [HarmonyPatch(typeof(PhysicalHUDRoot), "LateUpdate")]
+        private static class PhysicalHudRootPatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(
+                IEnumerable<CodeInstruction> instructions)
+            {
+                return TreatExternalViewAsCockpit(instructions, "PhysicalHUDRoot.LateUpdate");
+            }
+        }
+
+        [HarmonyPatch(typeof(PhysicalAirbaseOverlay), "LateUpdate")]
+        private static class PhysicalAirbaseOverlayPatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(
+                IEnumerable<CodeInstruction> instructions)
+            {
+                return TreatExternalViewAsCockpit(instructions, "PhysicalAirbaseOverlay.LateUpdate");
+            }
+        }
+
+        // Keeps the 3D HUD upright in the Orbit camera. The horizon ladder, aircraft
+        // symbol and flight-path marker keep their true attitude and direction.
+        [HarmonyPatch(typeof(PhysicalHUDCenter), nameof(PhysicalHUDCenter.UpdateFlightInstruments))]
+        private static class LevelPhysicalHudPatch
+        {
+            private static PhysicalHUDCenter leveledCenter;
+            private static Vector3 waterlinePosition;
+            private static Quaternion waterlineRotation;
+
+            private static void Prefix(PhysicalHUDCenter __instance)
+            {
+                // The game never resets the aircraft symbol, so undo last frame's change.
+                if (leveledCenter == null || leveledCenter != __instance)
+                {
+                    return;
+                }
+
+                leveledCenter = null;
+                __instance.WaterlineRenderer.transform.localPosition = waterlinePosition;
+                __instance.WaterlineRenderer.transform.localRotation = waterlineRotation;
+            }
+
+            private static void Postfix(PhysicalHUDCenter __instance)
+            {
+                if (Plugin.HudRoll.Value ||
+                    CameraStateManager.cameraMode != CameraMode.orbit ||
+                    !ShouldShowExternalHud())
+                {
+                    return;
+                }
+
+                Transform center = __instance.transform;
+                Vector3 up = Vector3.ProjectOnPlane(
+                    SceneSingleton<CameraStateManager>.i.mainCamera.transform.up, center.forward);
+                if (up.sqrMagnitude < 0.0001f)
+                {
+                    return;
+                }
+
+                Transform ladder = PitchLadderGimbal(__instance);
+                Transform waterline = __instance.WaterlineRenderer.transform;
+                Transform flightPath = __instance.FlightPathMarker;
+
+                waterlinePosition = waterline.localPosition;
+                waterlineRotation = waterline.localRotation;
+                leveledCenter = __instance;
+
+                Vector3 ladderPosition = ladder.position;
+                Quaternion ladderRotation = ladder.rotation;
+                Vector3 symbolPosition = waterline.position;
+                Quaternion symbolRotation = waterline.rotation;
+                Vector3 flightPathPosition = flightPath.position;
+
+                center.rotation = Quaternion.LookRotation(center.forward, up);
+
+                ladder.SetPositionAndRotation(ladderPosition, ladderRotation);
+                waterline.SetPositionAndRotation(symbolPosition, symbolRotation);
+                flightPath.position = flightPathPosition;
+            }
         }
 
         [HarmonyPatch(typeof(DynamicMap), "Minimize")]
@@ -439,29 +659,13 @@ namespace ThirdPersonHUDPlusStandalone
             }
         }
 
-        [HarmonyPatch(typeof(FlightHud), "Update")]
-        private static class FlightHudUpdatePatch
-        {
-            private static void Postfix(FlightHud __instance)
-            {
-                try
-                {
-                    UpdateFlightHud(__instance);
-                }
-                catch (Exception exception)
-                {
-                    LogErrorOnce("FlightHud.Update", exception);
-                }
-            }
-        }
-
         [HarmonyPatch(typeof(GLOC), nameof(GLOC.SimulateGLOC))]
         private static class GLocSimulatePatch
         {
             private static IEnumerable<CodeInstruction> Transpiler(
                 IEnumerable<CodeInstruction> instructions)
             {
-                return EnableExternalGForceEffect(instructions, "GLOC.SimulateGLOC");
+                return TreatExternalViewAsCockpit(instructions, "GLOC.SimulateGLOC");
             }
         }
 
@@ -471,7 +675,7 @@ namespace ThirdPersonHUDPlusStandalone
             private static IEnumerable<CodeInstruction> Transpiler(
                 IEnumerable<CodeInstruction> instructions)
             {
-                return EnableExternalGForceEffect(instructions, "GLOC.GLOC_OnSwitchCamera");
+                return TreatExternalViewAsCockpit(instructions, "GLOC.GLOC_OnSwitchCamera");
             }
         }
 
@@ -480,6 +684,7 @@ namespace ThirdPersonHUDPlusStandalone
         {
             private static void Postfix(FuelGauge __instance)
             {
+                currentFuelGauge = __instance;
                 try
                 {
                     UpdateGaugeRoll(__instance, FuelReadingField);
@@ -496,6 +701,7 @@ namespace ThirdPersonHUDPlusStandalone
         {
             private static void Postfix(ThrottleGauge __instance)
             {
+                currentThrottleGauge = __instance;
                 try
                 {
                     UpdateGaugeRoll(__instance, ThrottleReadingField);
